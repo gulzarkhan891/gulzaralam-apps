@@ -1,0 +1,89 @@
+name: Localize public pages
+on:
+  push:
+    paths: ['.github/workflows/languages.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  translate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        lang: [ur, es, hi, ar]
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          pip install -q requests beautifulsoup4
+          python - <<'PY'
+          import re,json,requests,concurrent.futures
+          from bs4 import BeautifulSoup
+          from requests.adapters import HTTPAdapter
+          root='https://gulzaralam.com/'
+          s=requests.Session()
+          s.mount('https://',HTTPAdapter(max_retries=3))
+          def get(url):
+              r=s.get(url,timeout=35)
+              r.raise_for_status()
+              return r.content.decode()
+          pages=[u for u in re.findall('<loc>(.*?)</loc>',get(root+'sitemap.xml')) if u.startswith(root) and not re.match('(ur|es|ar|hi)/',u[len(root):])]
+          assert len(pages)>50
+          def scan(url):
+              doc=BeautifulSoup(get(url),'html.parser')
+              for t in doc.select('script,style,svg,code,pre,textarea,noscript,template'):t.decompose()
+              return list(doc.stripped_strings)+[t[k] for t in doc.find_all(True) for k in ('placeholder','title','aria-label','alt') if t.has_attr(k)]
+          with concurrent.futures.ThreadPoolExecutor(4) as pool:
+              items=sum(pool.map(scan,pages),[])
+          for asset in ['app/c-EB3W5RJP.js','tools/calculators/calculators.js','tools/construction/construction.js','tools/international-v1.js','public.js','tools/measure-v1.js','ga-client-v1.js']:
+              try:items.extend(re.findall(r"""['"]([A-Z][\w ,?()/:%+.&!'-]{2,140})['"]""",get(root+asset)))
+              except Exception: pass
+          words=sorted(set(' '.join(x.split()) for x in items if re.search('[a-zA-Z]{2}',x) and not re.search('[{}<>@]|https?://',x)),key=len)
+          print('Public pages',len(pages),'strings',len(words))
+          json.dump(words,open('words.json','w'))
+          PY
+      - run: |
+          pip install -q torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+          pip install -q 'transformers==4.48.3' 'ctranslate2==4.5.0' sentencepiece sacremoses 'numpy<2'
+          export HF_HUB_DISABLE_XET=1
+          ct2-transformers-converter --model facebook/m2m100_418M --output_dir model --quantization int8
+          python -u - <<'PY'
+          import json,ctranslate2
+          from transformers import M2M100Tokenizer
+          lang='${{ matrix.lang }}'
+          tk=M2M100Tokenizer.from_pretrained('facebook/m2m100_418M',src_lang='en')
+          engine=ctranslate2.Translator('model',compute_type='int8',intra_threads=4)
+          words=json.load(open('words.json'))
+          out={}
+          for i in range(0,len(words),32):
+              batch=words[i:i+32]
+              tokens=[tk.convert_ids_to_tokens(tk.encode(x)) for x in batch]
+              results=engine.translate_batch(tokens,target_prefix=[['__'+lang+'__'] for _ in batch],beam_size=2,max_decoding_length=min(512,2*max(map(len,tokens))+12),no_repeat_ngram_size=4)
+              for x,r in zip(batch,results):
+                  v=tk.decode(tk.convert_tokens_to_ids(r.hypotheses[0][1:]),skip_special_tokens=True).strip()
+                  if v:out[x]=v
+              if i%320==0:print(i,len(words))
+          json.dump(out,open(lang+'.json','w'),ensure_ascii=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.lang }}
+          path: ${{ matrix.lang }}.json
+  publish:
+    needs: translate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: |
+          git config user.name github-actions
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add ur.json ar.json hi.json es.json
+          git commit -m "Update automated public interface translations" && git push
