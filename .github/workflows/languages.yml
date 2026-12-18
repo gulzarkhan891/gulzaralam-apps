@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   translate:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 100
     strategy:
       fail-fast: false
@@ -47,7 +47,7 @@ jobs:
           PY
       - run: |
           pip install -q torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
-          pip install -q 'transformers==4.48.3' 'ctranslate2==4.5.0' sentencepiece sacremoses 'numpy<2'
+          pip install -q 'transformers==4.48.3' 'ctranslate2>=4.6.1,<5' sentencepiece sacremoses 'numpy<2'
           export HF_HUB_DISABLE_XET=1
           ct2-transformers-converter --model facebook/m2m100_418M --output_dir model --quantization int8
           python -u - <<'PY'
@@ -61,7 +61,7 @@ jobs:
           for i in range(0,len(words),32):
               batch=words[i:i+32]
               tokens=[tk.convert_ids_to_tokens(tk.encode(x)) for x in batch]
-              results=engine.translate_batch(tokens,target_prefix=[['__'+lang+'__'] for _ in batch],beam_size=2,max_decoding_length=min(512,2*max(map(len,tokens))+12),no_repeat_ngram_size=4)
+              results=engine.translate_batch(tokens,target_prefix=[['__'+lang+'__'] for _ in batch],beam_size=1,max_decoding_length=min(512,2*max(map(len,tokens))+12),no_repeat_ngram_size=4)
               for x,r in zip(batch,results):
                   v=tk.decode(tk.convert_tokens_to_ids(r.hypotheses[0][1:]),skip_special_tokens=True).strip()
                   if v:out[x]=v
@@ -74,7 +74,7 @@ jobs:
           path: ${{ matrix.lang }}.json
   publish:
     needs: translate
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
