@@ -1,0 +1,104 @@
+name: Build companions and dictionaries
+on:
+  push:
+    paths: ['.github/workflows/build.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build test APK with Android SDK
+        run: |
+          set -eu
+          sdk="$ANDROID_HOME"
+          export PATH="$sdk/build-tools/35.0.0:$PATH"
+          lib="$sdk/platforms/android-35/android.jar"
+          mkdir -p classes res/drawable
+          curl -fsSL https://gulzaralam.com/icon-192.png -o res/drawable/icon.png || rm -f res/drawable/icon.png
+          cat > AndroidManifest.xml <<'XML'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.gulzaralam.tools" android:versionCode="1" android:versionName="1.0-preview">
+          <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="35"/>
+          <application android:label="GulzarAlam Tools" android:icon="@drawable/icon" android:allowBackup="false">
+          <activity android:name=".MainActivity" android:exported="true">
+          <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+          </activity></application></manifest>
+          XML
+          if ! file res/drawable/icon.png | grep -q 'PNG image'; then rm -f res/drawable/icon.png; sed -i 's| android:icon="@drawable/icon"||' AndroidManifest.xml; fi
+          cat > MainActivity.java <<'JAVA'
+          package com.gulzaralam.tools;
+          import android.app.Activity;
+          import android.content.*;
+          import android.os.Bundle;
+          import android.net.Uri;
+          public class MainActivity extends Activity {
+            public void onCreate(Bundle b){
+              super.onCreate(b);
+              Intent i=new Intent(Intent.ACTION_VIEW,Uri.parse("https://gulzaralam.com/"));
+              Bundle args=new Bundle();
+              args.putBinder("android.support.customtabs.extra.SESSION",null);
+              args.putInt("android.support.customtabs.extra.TOOLBAR_COLOR",0xff101b20);
+              i.putExtras(args);
+              try { startActivity(i); } catch(ActivityNotFoundException e){
+                android.widget.Toast.makeText(this,"Please install a browser.",1).show();
+              }
+              finish();
+            }
+          }
+          JAVA
+          javac -source 8 -target 8 -classpath "$lib" -d classes MainActivity.java
+          jar cf app.jar -C classes .
+          d8 --lib "$lib" --min-api 24 app.jar
+          aapt package -f -M AndroidManifest.xml -S res -I "$lib" -F raw.apk
+          zip raw.apk classes.dex
+          zipalign -f 4 raw.apk aligned.apk
+          keytool -genkeypair -keystore preview.jks -alias preview -storepass android -keypass android -keyalg RSA -validity 3650 -dname "CN=GulzarAlam Preview"
+          apksigner sign --ks preview.jks --ks-pass pass:android --out GulzarAlam.apk aligned.apk
+          apksigner verify GulzarAlam.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Android
+          path: GulzarAlam.apk
+  windows:
+    runs-on: windows-latest
+    steps:
+      - shell: powershell
+        run: |
+          @'
+          using System;
+          using System.Diagnostics;
+          using System.IO;
+          class GulzarAlam {
+            [STAThread] static void Main(){
+              const string site="https://gulzaralam.com/";
+              foreach(string folder in new[]{Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles)}){
+                foreach(string app in new[]{@"Microsoft\Edge\Application\msedge.exe",@"Google\Chrome\Application\chrome.exe"}){
+                  string exe=Path.Combine(folder,app);
+                  if(File.Exists(exe)){ Process.Start(exe,"--app="+site); return; }
+                }
+              }
+              Process.Start(site);
+            }
+          }
+          '@ | Set-Content GulzarAlam.cs
+          & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /target:winexe GulzarAlam.cs
+          if (!(Test-Path GulzarAlam.exe)) { throw "Build failed" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Windows
+          path: GulzarAlam.exe
+  preview:
+    permissions:
+      contents: write
+    needs: [android, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum GulzarAlam.* > SHA256SUMS.txt
+          gh release create "preview-$GITHUB_RUN_NUMBER" GulzarAlam.apk GulzarAlam.exe SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --prerelease --title "GulzarAlam browser companions" --notes "Preview launchers for https://gulzaralam.com/ using Android Custom Tabs or your browser and Windows Edge or Chrome app mode. Requires a browser. Temporary Android signing key, unsigned Windows build. For permanent installation use the website's Install option."
